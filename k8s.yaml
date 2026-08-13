@@ -1,0 +1,88 @@
+# LizAI bridge — MCP server pod + service + RBAC + bus ConfigMaps.
+# server.py is delivered via the ConfigMap `lizai-spike-app` (created from
+# server.py at deploy time), mounted at /app. Same namespace as the AI agent so
+# the mcpURL `<svc>.cattle-ai-agent-system.svc` resolves like rancher-mcp-server.
+#
+# The pod uses the `lizai-bridge` ServiceAccount, which can read/patch the two
+# bus ConfigMaps (lizai-bus-req / lizai-bus-resp) in this namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lizai-bridge
+  namespace: cattle-ai-agent-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lizai-bridge
+  namespace: cattle-ai-agent-system
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch, create, update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lizai-bridge
+  namespace: cattle-ai-agent-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: lizai-bridge
+subjects:
+  - kind: ServiceAccount
+    name: lizai-bridge
+    namespace: cattle-ai-agent-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lizai-bus-req
+  namespace: cattle-ai-agent-system
+  labels: { app: lizai-bridge, bus: request }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lizai-bus-resp
+  namespace: cattle-ai-agent-system
+  labels: { app: lizai-bridge, bus: response }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lizai-spike-mcp
+  namespace: cattle-ai-agent-system
+  labels: { app: lizai-spike-mcp }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: lizai-spike-mcp } }
+  template:
+    metadata:
+      labels: { app: lizai-spike-mcp }
+    spec:
+      serviceAccountName: lizai-bridge
+      containers:
+        - name: server
+          image: python:3.12-slim
+          command: ["sh", "-c", "pip install --no-cache-dir --root-user-action=ignore 'mcp<2' uvicorn kubernetes && python /app/server.py"]
+          ports: [{ containerPort: 80, protocol: TCP }]
+          volumeMounts:
+            - { mountPath: /app, name: app }
+          resources:
+            limits: { cpu: 250m, memory: 256Mi }
+            requests: { cpu: 50m, memory: 64Mi }
+      volumes:
+        - name: app
+          configMap: { name: lizai-spike-app, defaultMode: 420 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lizai-spike-mcp
+  namespace: cattle-ai-agent-system
+  labels: { app: lizai-spike-mcp }
+spec:
+  selector: { app: lizai-spike-mcp }
+  ports: [{ port: 80, targetPort: 80, protocol: TCP }]

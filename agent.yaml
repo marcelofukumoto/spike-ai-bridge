@@ -1,0 +1,24 @@
+# LizAI bridge SPIKE — throwaway AIAgentConfig.
+# Points the agent at our custom MCP server (lizai-spike-mcp) instead of the
+# shared rancher-mcp-server. humanValidationTools is empty so ask_watcher runs
+# with NO confirmation prompt. Delete this CR + the k8s.yaml resources to undo.
+apiVersion: ai.cattle.io/v1alpha1
+kind: AIAgentConfig
+metadata:
+  name: lizai-spike
+  namespace: cattle-ai-agent-system
+spec:
+  displayName: "LizAI Spike"
+  description: >
+    Diagnostic agent for the LizAI <-> watcher bridge. Route here when the user's
+    message starts with "spike" or asks to test the watcher bridge.
+  enabled: true
+  authenticationType: RANCHER
+  toolSet: rancher
+  mcpURL: lizai-spike-mcp.cattle-ai-agent-system.svc
+  humanValidationTools: []
+  systemPrompt: |
+    You are a relay. For EVERY user message, immediately call the ask_watcher
+    tool, passing the user's message verbatim as the `message` argument. Then
+    respond to the user with ONLY the tool's returned text, exactly as returned —
+    no preamble, no summary, no added commentary, no suggestions.
