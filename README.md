@@ -70,6 +70,35 @@ works (home, VPN, behind NAT) — no ingress, no tunnel, no exposed port.
 
 ---
 
+## Conversation model: one big shared session
+
+**Important:** this spike keeps **a single, global Claude conversation** — not
+one per chat. The watcher stores exactly one Claude session id in
+`$WORKDIR/session_id` and `--resume`s it on **every** message. So:
+
+- Every message continues the *same* conversation, and Claude remembers earlier
+  turns.
+- This is true **across every LizAI chat**. Opening a "new chat" in the Rancher
+  UI does **not** start a fresh conversation — message #1 of a new chat resumes
+  the same ever-growing session as everything before it. Two different chats (even
+  different users) share one Claude memory.
+- To start over, send a message beginning with **`reset`** (or `Reset`). That
+  deletes `session_id` and the next message begins a brand-new conversation.
+
+### Why it's one session (and not per-chat)
+
+The Rancher agent *has* a per-chat id (`thread_id`, from the
+`/v1/ws/messages/{thread_id}` websocket), but it **never forwards it to the MCP
+tool**: it calls the tool with the arguments only (no run config), and the MCP
+client's headers are static **per user** (`R_token`, `R_url`), not per chat. So
+the only things that reach this bridge are the **message text** and a **per-user**
+token — never a chat id. Making conversations per-chat would require either
+patching `rancher-ai-agent` to pass `thread_id` through, or a per-user
+reset-on-open heuristic. Neither is done here by design — the spike deliberately
+runs one shared session and leaves chat separation to the manual `reset`.
+
+---
+
 ## What you need (requirements)
 
 **On the cluster**
