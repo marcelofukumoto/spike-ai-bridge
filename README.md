@@ -56,8 +56,9 @@ flowchart LR
 3. The MCP server writes the message into `lizai-bus-req` under a fresh turn-id,
    then **block-polls** `lizai-bus-resp` for a reply with that id.
 4. The local **watcher** (`watch.sh`) sees the new turn-id, runs `claude -p`
-   (with `KUBECONFIG` set, scoped to `Bash(kubectl:*)`), and writes Claude's final
-   text into `lizai-bus-resp`.
+   (with `KUBECONFIG` set, scoped to `Bash(kubectl:*)`), and writes the reply — a
+   **progress transcript of the steps taken, plus the final answer** — into
+   `lizai-bus-resp`.
 5. The MCP server's poll returns the reply to the agent, which mirrors it to the
    user. Claude's session id is persisted and `--resume`'d, so the next message
    continues the same conversation.
@@ -67,6 +68,45 @@ flowchart LR
 It needs zero inbound networking to your laptop. The watcher only makes
 *outbound* `kubectl` calls to the cluster API, so it works from anywhere kubectl
 works (home, VPN, behind NAT) — no ingress, no tunnel, no exposed port.
+
+---
+
+## Progress log: showing the steps, not just the answer
+
+The watcher runs claude with `--output-format stream-json` and converts that
+event stream into a readable **progress log**: each tool action and any narration
+claude emits along the way, followed by its final answer. So a reply in the chat
+looks like:
+
+```
+🔧 Bash — kubectl get pods -n kube-system
+💬 Two pods are CrashLoopBackOff; checking their logs…
+🔧 Bash — kubectl logs -n kube-system pod/coredns-… --tail=50
+
+──────────
+
+Two CoreDNS pods are crashing because … Here's what I found and fixed: …
+```
+
+- `🔧 <tool> — <cmd>` = an action it took (e.g. a `kubectl` call).
+- `💬 …` = narration between steps.
+- Everything below the `──────────` is the **final answer** (verbatim, unclipped).
+
+Set **`STREAM_PROGRESS=false`** to go back to returning only the final answer.
+Simple questions that use no tools return just the answer, with no progress
+header. The raw event stream for the last run is kept at
+`$WORKDIR/last-stream.jsonl` for debugging.
+
+### Why the progress isn't live, token-by-token
+
+The log is **aggregated and returned once**, when the run finishes — the chat
+does not update live *during* the run. That's an architectural ceiling, not an
+oversight: the agent calls `ask_watcher` and gets **one** return value, and the
+Rancher agent doesn't forward partial/streamed tool output to the chat UI. So the
+most we can do from the bridge is hand back the whole step-by-step story in that
+single return (the agent's own LLM then streams *that* text out to the bubble).
+True live progress *during* the run would require patching `rancher-ai-agent` (or
+a streaming MCP contract it honors) — deliberately out of scope for the spike.
 
 ---
 
@@ -205,7 +245,9 @@ Both sides read environment variables; the defaults match `k8s.yaml`.
 | `KUBECONFIG` | `~/.kube/config` | Cluster access **and** the identity Claude acts as |
 | `MODEL` | *(claude default)* | e.g. pin a specific model; empty uses your pinned default |
 | `ALLOWED_TOOLS` | `Bash(kubectl:*)` | What Claude may run locally — kubectl only by design |
-| `WORKDIR` | `~/.lizai-bridge/work` | Isolates Claude from any local repo context; holds `session_id` |
+| `WORKDIR` | `~/.lizai-bridge/work` | Isolates Claude from any local repo context; holds `session_id` + `last-stream.jsonl` |
+| `STREAM_PROGRESS` | `true` | `true` = reply is the progress log + final answer; `false` = final answer only |
+| `SHOW_THINKING` | `false` | `true` = include `💭 (thinking…)` markers in the progress log |
 | `INTERVAL` | `2` | Bus poll interval (seconds) |
 | `BUS_NAMESPACE` / `BUS_REQ` / `BUS_RESP` | `cattle-ai-agent-system` / `lizai-bus-req` / `lizai-bus-resp` | Bus location |
 
@@ -268,7 +310,7 @@ kubectl -n cattle-ai-agent-system delete configmap lizai-spike-app
 | File | What it is |
 |------|-----------|
 | `server.py` | The MCP server (`ask_watcher` tool) — the linchpin between agent and watcher |
-| `watch.sh` | The local `claude -p` brain that polls the bus and does the real work |
+| `watch.sh` | The local `claude -p` brain that polls the bus, streams claude's steps into a progress log, and does the real work |
 | `k8s.yaml` | MCP server Deployment + Service, `lizai-bridge` RBAC, and the two bus ConfigMaps |
 | `agent.yaml` | The `lizai-spike` `AIAgentConfig` pointing the LizAI agent at our MCP server |
 | `deploy.sh` | Convenience: pack `server.py`, apply `k8s.yaml`, register `agent.yaml` |
