@@ -1,0 +1,90 @@
+# LizAI SCOPED bridge — parallel to the original spike (all names: lizai-scoped-*).
+# Leaves lizai-spike / lizai-bus-* / lizai-spike-mcp untouched.
+#
+# server.py is delivered via ConfigMap `lizai-scoped-app` (created from server.py
+# at deploy time by deploy.sh). The MCP server SA can read/patch the two scoped
+# bus ConfigMaps AND create/delete the per-turn token Secrets.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lizai-scoped-mcp
+  namespace: cattle-ai-agent-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lizai-scoped-mcp
+  namespace: cattle-ai-agent-system
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [get, list, watch, create, update, patch]
+  # per-turn derived-token Secrets are created in the dedicated `lizai-scoped-tokens`
+  # namespace (see p2-rbac.yaml) — NOT here — so the watcher SA can be scoped to
+  # only those Secrets without seeing this namespace's llm-secret etc.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lizai-scoped-mcp
+  namespace: cattle-ai-agent-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: lizai-scoped-mcp
+subjects:
+  - kind: ServiceAccount
+    name: lizai-scoped-mcp
+    namespace: cattle-ai-agent-system
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lizai-scoped-req
+  namespace: cattle-ai-agent-system
+  labels: { app: lizai-scoped, bus: request }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lizai-scoped-resp
+  namespace: cattle-ai-agent-system
+  labels: { app: lizai-scoped, bus: response }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lizai-scoped-mcp
+  namespace: cattle-ai-agent-system
+  labels: { app: lizai-scoped-mcp }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: lizai-scoped-mcp } }
+  template:
+    metadata:
+      labels: { app: lizai-scoped-mcp }
+    spec:
+      serviceAccountName: lizai-scoped-mcp
+      containers:
+        - name: server
+          image: python:3.12-slim
+          command: ["sh", "-c", "pip install --no-cache-dir --root-user-action=ignore 'mcp<2' uvicorn kubernetes requests && python /app/server.py"]
+          ports: [{ containerPort: 80, protocol: TCP }]
+          volumeMounts:
+            - { mountPath: /app, name: app }
+          resources:
+            limits: { cpu: 250m, memory: 256Mi }
+            requests: { cpu: 50m, memory: 64Mi }
+      volumes:
+        - name: app
+          configMap: { name: lizai-scoped-app, defaultMode: 420 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lizai-scoped-mcp
+  namespace: cattle-ai-agent-system
+  labels: { app: lizai-scoped-mcp }
+spec:
+  selector: { app: lizai-scoped-mcp }
+  ports: [{ port: 80, targetPort: 80, protocol: TCP }]

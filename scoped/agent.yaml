@@ -1,0 +1,24 @@
+# LizAI SCOPED bridge — AIAgentConfig. Parallel to `lizai-spike`; does NOT replace it.
+# Points at the scoped MCP server (lizai-scoped-mcp). humanValidationTools empty
+# for now (P3 adds mutation gating). Route here for the scoped/RBAC-safe path.
+apiVersion: ai.cattle.io/v1alpha1
+kind: AIAgentConfig
+metadata:
+  name: lizai-scoped
+  namespace: cattle-ai-agent-system
+spec:
+  displayName: "LizAI Scoped"
+  description: >
+    RBAC-safe LizAI <-> Claude Code bridge: tools run as the chatting user via the
+    Rancher MCP server (no shared admin kubeconfig). Route here when the user's
+    message starts with "scoped" or asks to test the scoped bridge.
+  enabled: true
+  authenticationType: RANCHER
+  toolSet: rancher
+  mcpURL: lizai-scoped-mcp.cattle-ai-agent-system.svc
+  humanValidationTools: []
+  systemPrompt: |
+    You are a relay. For EVERY user message, immediately call the ask_watcher
+    tool, passing the user's message verbatim as the `message` argument. Then
+    respond to the user with ONLY the tool's returned text, exactly as returned —
+    no preamble, no summary, no added commentary, no suggestions.

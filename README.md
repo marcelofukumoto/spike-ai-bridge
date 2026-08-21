@@ -4,24 +4,93 @@ Bridge the **LizAI** assistant in the Rancher UI to a real, apply-capable
 [Claude Code](https://claude.com/claude-code) (`claude -p`) running on your own
 machine — under your own Claude subscription.
 
-The built-in Rancher AI agent (LizAI) is a thin chat front-end. This spike turns
+The built-in Rancher AI agent (LizAI) is a thin chat front-end. This repo turns
 it into a front-end for a full Claude Code "brain": you type in the Rancher chat,
-Claude runs locally with `kubectl` in hand, inspects and **changes** the cluster,
-and its answer is mirrored back into the chat. Conversation state is preserved
-across messages.
+Claude does the real work, and its answer is mirrored back into the chat.
 
-> **Status: spike.** Names still say `lizai-spike` / `lizai-bridge`. The MCP
-> server pip-installs its deps at pod boot rather than from a baked image. Good
+There are **two bridges** in this repo — same wiring idea, very different trust
+model. Pick by how much power you want Claude to have.
+
+| | **`spike/`** — the original spike | **`scoped/`** — RBAC-safe bridge |
+|---|---|---|
+| Claude's cluster access | Your **full `KUBECONFIG`** + local `kubectl` | **No kubeconfig.** Acts through `rancher-mcp-server` |
+| Who Claude acts as | One fixed identity (the watcher's kubeconfig) — same for **every** user | **The chatting user**, under *their* Rancher RBAC |
+| Blast radius | Whatever that kubeconfig can do (often cluster-admin) | Only what that user is allowed to do; **read-only by default** |
+| Conversation memory | **One global** session shared across all chats/users | **Per-user** session (Option C) |
+| Credentials on the bus | n/a (watcher holds the kubeconfig) | Only a **short-TTL derived token** in a per-turn Secret — raw `R_SESS` never leaves the cluster |
+| Good for | Fast demos, an admin driving the whole cluster | Letting real users chat safely; production-shaped |
+
+Both run **in parallel** in the same cluster (distinct names: `lizai-spike-*`
+vs `lizai-scoped-*`), so deploying one never disturbs the other.
+
+## Repo structure
+
+```
+spike-ai-bridge/
+├── README.md            ← you are here
+├── spike/               ← Bridge 1: full-power spike (claude has KUBECONFIG + kubectl)
+│   ├── server.py            MCP server — the ask_watcher tool
+│   ├── watch.sh             local claude -p brain (KUBECONFIG, Bash(kubectl:*))
+│   ├── k8s.yaml             MCP Deployment/Service + lizai-bridge RBAC + bus ConfigMaps
+│   ├── agent.yaml           the lizai-spike AIAgentConfig
+│   └── deploy.sh            pack server.py, apply k8s.yaml, register agent.yaml
+└── scoped/              ← Bridge 2: RBAC-scoped bridge (claude acts AS the user, no kubeconfig)
+    ├── server.py            scoped MCP server — mints per-user token, relays over the bus
+    ├── watch-scoped.sh      local claude -p brain (NO kubeconfig; rancher MCP tools only)
+    ├── empower.sh           drop into an INTERACTIVE claude with the same scoped tools
+    ├── hooks/
+    │   └── mcp-mutation-guard.sh   PreToolUse guard: read-only unless opted in
+    ├── k8s.yaml             MCP Deployment/Service + lizai-scoped-mcp RBAC + bus ConfigMaps
+    ├── p2-rbac.yaml         token namespace + least-privilege watcher ServiceAccount
+    ├── agent.yaml           the lizai-scoped AIAgentConfig
+    └── deploy.sh            pack server.py, apply k8s.yaml + agent.yaml
+```
+
+> **Status: spike.** Names still say `lizai-spike` / `lizai-scoped`. The MCP
+> servers pip-install their deps at pod boot rather than from a baked image. Good
 > enough to demo and iterate; not hardened for production.
 
 ---
 
-## Architecture
+# Shared design
 
 Neither end talks to the other directly. The **Agent** only ever sees an MCP
 tool called `ask_watcher`; the **watcher** only ever sees two ConfigMaps. The
 **MCP server** is the linchpin that connects them, and the two ConfigMaps are the
 message bus between them.
+
+### Why a ConfigMap bus?
+
+It needs zero inbound networking to your laptop. The watcher only makes
+*outbound* `kubectl` calls to the cluster API, so it works from anywhere kubectl
+works (home, VPN, behind NAT) — no ingress, no tunnel, no exposed port.
+
+### What you need on the cluster (both bridges)
+
+- A Rancher install with the **AI agent / LizAI** feature enabled — i.e. the
+  `ai.cattle.io/v1alpha1` `AIAgentConfig` CRD and the `rancher-ai-agent` app
+  running in the `cattle-ai-agent-system` namespace.
+- `kubectl` access with permission to create RBAC, Deployments, ConfigMaps, and
+  the `AIAgentConfig` CR in that namespace (cluster-admin is simplest to deploy).
+
+### What you need on your machine (both bridges)
+
+- `bash`, `kubectl`, and `jq`.
+- The **`claude` CLI** ([Claude Code](https://claude.com/claude-code)) installed
+  and **logged in** — this is what lets the bridge use your subscription instead
+  of wiring an API key into Rancher.
+- Network reachability to the cluster API (outbound only).
+
+### The repo contains no secrets
+
+Your Claude auth lives with the local `claude` CLI. Cluster auth lives in your
+`KUBECONFIG` (spike) or is minted per-turn at runtime (scoped). `.gitignore`
+blocks `.mcp.json`, `settings.json`, `.env`, and per-run scratch so a minted
+token can never be committed.
+
+---
+
+# Bridge 1 — `spike/` (full-power)
 
 ```mermaid
 flowchart LR
@@ -51,7 +120,7 @@ flowchart LR
 **Flow of one message**
 
 1. User types in the LizAI chat and routes to the **LizAI Spike** agent.
-2. The agent calls the only tool it has, `ask_watcher(message)`, on the in-cluster
+2. The agent calls its only tool, `ask_watcher(message)`, on the in-cluster
    **MCP server** (`lizai-spike-mcp`).
 3. The MCP server writes the message into `lizai-bus-req` under a fresh turn-id,
    then **block-polls** `lizai-bus-resp` for a reply with that id.
@@ -63,20 +132,11 @@ flowchart LR
    user. Claude's session id is persisted and `--resume`'d, so the next message
    continues the same conversation.
 
-### Why a ConfigMap bus?
-
-It needs zero inbound networking to your laptop. The watcher only makes
-*outbound* `kubectl` calls to the cluster API, so it works from anywhere kubectl
-works (home, VPN, behind NAT) — no ingress, no tunnel, no exposed port.
-
----
-
-## Progress log: showing the steps, not just the answer
+### Progress log: showing the steps, not just the answer
 
 The watcher runs claude with `--output-format stream-json` and converts that
 event stream into a readable **progress log**: each tool action and any narration
-claude emits along the way, followed by its final answer. So a reply in the chat
-looks like:
+claude emits along the way, followed by its final answer. So a reply looks like:
 
 ```
 🔧 Bash — kubectl get pods -n kube-system
@@ -88,229 +148,251 @@ looks like:
 Two CoreDNS pods are crashing because … Here's what I found and fixed: …
 ```
 
-- `🔧 <tool> — <cmd>` = an action it took (e.g. a `kubectl` call).
-- `💬 …` = narration between steps.
-- Everything below the `──────────` is the **final answer** (verbatim, unclipped).
+Set **`STREAM_PROGRESS=false`** to return only the final answer. The progress is
+**aggregated and returned once** when the run finishes — the chat does not update
+live *during* the run, because the agent calls `ask_watcher` and gets **one**
+return value (true live progress would require patching `rancher-ai-agent`).
 
-Set **`STREAM_PROGRESS=false`** to go back to returning only the final answer.
-Simple questions that use no tools return just the answer, with no progress
-header. The raw event stream for the last run is kept at
-`$WORKDIR/last-stream.jsonl` for debugging.
+### Conversation model: one big shared session
 
-### Why the progress isn't live, token-by-token
+This spike keeps **a single, global Claude conversation** — not one per chat. The
+watcher stores exactly one Claude session id in `$WORKDIR/session_id` and
+`--resume`s it on **every** message, **across every LizAI chat and every user**.
+Opening a "new chat" in the UI does *not* start fresh. To start over, send a
+message beginning with **`reset`**. (This is a consequence of the Rancher agent
+never forwarding its per-chat `thread_id` to the MCP tool — only the message text
+and a per-user token reach the bridge.)
 
-The log is **aggregated and returned once**, when the run finishes — the chat
-does not update live *during* the run. That's an architectural ceiling, not an
-oversight: the agent calls `ask_watcher` and gets **one** return value, and the
-Rancher agent doesn't forward partial/streamed tool output to the chat UI. So the
-most we can do from the bridge is hand back the whole step-by-step story in that
-single return (the agent's own LLM then streams *that* text out to the bubble).
-True live progress *during* the run would require patching `rancher-ai-agent` (or
-a streaming MCP contract it honors) — deliberately out of scope for the spike.
-
----
-
-## Conversation model: one big shared session
-
-**Important:** this spike keeps **a single, global Claude conversation** — not
-one per chat. The watcher stores exactly one Claude session id in
-`$WORKDIR/session_id` and `--resume`s it on **every** message. So:
-
-- Every message continues the *same* conversation, and Claude remembers earlier
-  turns.
-- This is true **across every LizAI chat**. Opening a "new chat" in the Rancher
-  UI does **not** start a fresh conversation — message #1 of a new chat resumes
-  the same ever-growing session as everything before it. Two different chats (even
-  different users) share one Claude memory.
-- To start over, send a message beginning with **`reset`** (or `Reset`). That
-  deletes `session_id` and the next message begins a brand-new conversation.
-
-### Why it's one session (and not per-chat)
-
-The Rancher agent *has* a per-chat id (`thread_id`, from the
-`/v1/ws/messages/{thread_id}` websocket), but it **never forwards it to the MCP
-tool**: it calls the tool with the arguments only (no run config), and the MCP
-client's headers are static **per user** (`R_token`, `R_url`), not per chat. So
-the only things that reach this bridge are the **message text** and a **per-user**
-token — never a chat id. Making conversations per-chat would require either
-patching `rancher-ai-agent` to pass `thread_id` through, or a per-user
-reset-on-open heuristic. Neither is done here by design — the spike deliberately
-runs one shared session and leaves chat separation to the manual `reset`.
-
----
-
-## What you need (requirements)
-
-**On the cluster**
-
-- A Rancher install with the **AI agent / LizAI** feature enabled — i.e. the
-  `ai.cattle.io/v1alpha1` `AIAgentConfig` CRD and the `rancher-ai-agent` app
-  running in the `cattle-ai-agent-system` namespace.
-- `kubectl` access with permission to create RBAC, Deployments, ConfigMaps, and
-  the `AIAgentConfig` CR in that namespace (cluster-admin is simplest).
-
-**On your machine (the watcher host)**
-
-- `bash`, `kubectl`, and `jq`.
-- The **`claude` CLI** ([Claude Code](https://claude.com/claude-code)) installed
-  and **logged in** (this is what lets the bridge use your subscription instead of
-  wiring an API key into Rancher).
-- A **`KUBECONFIG`** that can read/patch ConfigMaps in `cattle-ai-agent-system`
-  **and** do whatever cluster work you want Claude to perform (it acts through
-  this kubeconfig).
-- Network reachability to the cluster API (outbound only).
-
-**The three moving parts** (don't forget the middle one):
-
-| Part | Where | Provided by |
-|------|-------|-------------|
-| Agent (`AIAgentConfig: lizai-spike`) | in cluster | `agent.yaml` |
-| **MCP server (`lizai-spike-mcp`, tool `ask_watcher`)** | in cluster | `server.py` + `k8s.yaml` |
-| Watcher (`claude -p` brain) | your machine | `watch.sh` |
-| Message bus (`lizai-bus-req` / `lizai-bus-resp`) | in cluster | `k8s.yaml` |
-
----
-
-## Setup — step by step
-
-### 1. Clone
+### Setup
 
 ```bash
-git clone https://github.com/marcelofukumoto/spike-ai-bridge.git
-cd spike-ai-bridge
-```
-
-### 2. Deploy the in-cluster half
-
-Point `kubectl` at the Rancher management cluster, then:
-
-```bash
-./deploy.sh
-```
-
-`deploy.sh` does three things (re-run it any time you edit `server.py`):
-
-1. Packs `server.py` into the `lizai-spike-app` ConfigMap. **This is the step
-   that's easy to miss** — `k8s.yaml` *mounts* that ConfigMap at `/app` but does
-   not contain the code.
-2. Applies `k8s.yaml`: the `lizai-bridge` ServiceAccount + Role/RoleBinding
-   (configmap access), the `lizai-bus-req` / `lizai-bus-resp` ConfigMaps, and the
-   `lizai-spike-mcp` Deployment + Service. Then rolls the deployment so the pod
-   picks up the code.
-3. Applies `agent.yaml`: the `lizai-spike` `AIAgentConfig`, pointed at
-   `lizai-spike-mcp.cattle-ai-agent-system.svc`.
-
-Confirm the MCP pod is actually **ready** (it pip-installs `mcp<2 uvicorn
-kubernetes` on boot, so give it a moment):
-
-```bash
+cd spike
+./deploy.sh                        # in-cluster half (re-run after editing server.py)
+# wait for the pod:
 kubectl -n cattle-ai-agent-system logs deploy/lizai-spike-mcp -f
-# wait for:  [bridge] up; bus ns=... req=lizai-bus-req resp=lizai-bus-resp
-```
+#   → [bridge] up; bus ns=... req=lizai-bus-req resp=lizai-bus-resp
 
-### 3. Run the watcher on your machine
-
-In a **persistent** session (tmux, screen, systemd, or launchd — not a terminal
-you'll close):
-
-```bash
+# then, in a PERSISTENT session (tmux/screen/systemd/launchd):
 KUBECONFIG=/path/to/your/kubeconfig ./watch.sh
 ```
 
-You should see:
+Open the Rancher UI → **LizAI**, select **LizAI Spike**, and chat (*"list the
+deployments in kube-system"*, *"scale X to 2"*). Send **`reset`** to start over.
 
-```
-[watcher] claude brain started (ns=cattle-ai-agent-system tools='Bash(kubectl:*)' workdir=/Users/you/.lizai-bridge/work model='default')
-```
-
-### 4. Chat
-
-Open the Rancher UI → **LizAI**, select the **LizAI Spike** agent, and send a
-message such as *"list the deployments in kube-system"* or *"scale the X
-deployment to 2"*. The watcher log will show it running `claude -p`, and the
-answer appears back in the chat.
-
-Send a message starting with **`reset`** to start a fresh Claude conversation.
-
----
-
-## Configuration
-
-Both sides read environment variables; the defaults match `k8s.yaml`.
-
-**Watcher (`watch.sh`)**
+### Configuration (`watch.sh`)
 
 | Var | Default | Purpose |
 |-----|---------|---------|
 | `KUBECONFIG` | `~/.kube/config` | Cluster access **and** the identity Claude acts as |
-| `MODEL` | *(claude default)* | e.g. pin a specific model; empty uses your pinned default |
+| `MODEL` | *(claude default)* | Pin a specific model; empty uses your pinned default |
 | `ALLOWED_TOOLS` | `Bash(kubectl:*)` | What Claude may run locally — kubectl only by design |
-| `WORKDIR` | `~/.lizai-bridge/work` | Isolates Claude from any local repo context; holds `session_id` + `last-stream.jsonl` |
-| `STREAM_PROGRESS` | `true` | `true` = reply is the progress log + final answer; `false` = final answer only |
-| `SHOW_THINKING` | `false` | `true` = include `💭 (thinking…)` markers in the progress log |
+| `WORKDIR` | `~/.lizai-bridge/work` | Isolates Claude from local repo context; holds `session_id` |
+| `STREAM_PROGRESS` | `true` | `true` = progress log + final answer; `false` = final answer only |
+| `SHOW_THINKING` | `false` | `true` = include `💭 (thinking…)` markers |
 | `INTERVAL` | `2` | Bus poll interval (seconds) |
-| `BUS_NAMESPACE` / `BUS_REQ` / `BUS_RESP` | `cattle-ai-agent-system` / `lizai-bus-req` / `lizai-bus-resp` | Bus location |
 
-**MCP server (`server.py`, via the Deployment)**
+MCP server (`server.py`): `BUS_NAMESPACE`/`BUS_REQ`/`BUS_RESP`, and
+`WATCHER_TIMEOUT` (300s max wait for the reply).
+
+### Security notes
+
+- The watcher runs Claude **apply-capable**: it changes the cluster through your
+  `KUBECONFIG`. Scope that kubeconfig to what you're comfortable letting chat do.
+- `ALLOWED_TOOLS` restricts Claude to `kubectl` locally — full cluster power,
+  contained *local* blast radius.
+- `agent.yaml` sets `humanValidationTools: []`, so `ask_watcher` runs with **no**
+  confirmation prompt. Add the tool there for a click-to-approve step.
+
+> **If you want per-user RBAC and read-only-by-default instead of a shared admin
+> kubeconfig, use `scoped/` below.**
+
+---
+
+# Bridge 2 — `scoped/` (RBAC-safe)
+
+Same bus idea, but Claude gets **no kubeconfig and no `kubectl`**. Every cluster
+action goes through Rancher's own **`rancher-mcp-server`** *as the chatting user*,
+so Rancher enforces that user's RBAC (via `SubjectAccessReview`) on every call.
+It's **read-only by default**; mutations require an explicit opt-in.
+
+```mermaid
+flowchart LR
+    U[User in Rancher UI<br/>LizAI chat] -->|message + R_SESS| A
+
+    subgraph cluster["Rancher mgmt cluster"]
+        A["rancher-ai-agent<br/>(AIAgentConfig: lizai-scoped)<br/>authenticationType: RANCHER"]
+        M["lizai-scoped-mcp<br/>tool: ask_watcher"]
+        RMS["rancher-mcp-server<br/>(native Rancher tools)"]
+        REQ[("lizai-scoped-req")]
+        RESP[("lizai-scoped-resp")]
+        SEC[["Secret<br/>lizai-scoped-turn-&lt;id&gt;<br/>ns: lizai-scoped-tokens"]]
+        A -->|ask_watcher + R_token/R_url headers| M
+        M -->|1 mint short-TTL derived token| A
+        M -->|2 write derived token| SEC
+        M -->|3 write message| REQ
+        RESP -->|6 read reply| M
+    end
+
+    subgraph local["Your machine (least-privilege SA kubeconfig)"]
+        W["watch-scoped.sh<br/>claude -p · NO kubeconfig<br/>tools = mcp__rancher only"]
+    end
+
+    REQ -->|4 poll| W
+    SEC -->|4 read derived token| W
+    W -.->|5 rancher tools AS THE USER<br/>via port-forward| RMS
+    W -->|writes reply| RESP
+    M -->|returns reply| A
+    A -->|final answer| U
+```
+
+**Flow of one message**
+
+1. The `lizai-scoped` agent (`authenticationType: RANCHER`) forwards the browser's
+   `R_SESS` to the scoped MCP server as `R_token` / `R_url` **headers**.
+2. The scoped MCP server (`server.py`) reads those headers and **mints a
+   short-TTL derived Rancher token** (`POST {R_url}/v3/tokens`) — it inherits the
+   user's RBAC, bounded by TTL. **The raw `R_SESS` never leaves the cluster and
+   never touches the bus.**
+3. It writes the derived token + `R_url` + `user_id` into a **per-turn Secret**
+   (`lizai-scoped-turn-<id>`) in a dedicated namespace `lizai-scoped-tokens` —
+   never alongside the chat text — and the message into `lizai-scoped-req`.
+4. The **watcher** (`watch-scoped.sh`) picks up the turn, reads the derived token
+   from the Secret **into an env var** (never argv, never the prompt), and writes
+   claude's `.mcp.json` pointing at `rancher-mcp-server` (via a port-forward), with
+   the token injected as an MCP request header from that env var.
+5. `claude -p` runs with **only** the `mcp__rancher` tools and a PreToolUse
+   **mutation guard**. Every tool call hits `rancher-mcp-server` as the user;
+   Rancher enforces RBAC. Read-only unless `SCOPED_ALLOW_MUTATIONS=true`.
+6. The reply is written to `lizai-scoped-resp`; the MCP server returns it to the
+   agent, which mirrors it to the user. The MCP server then deletes the per-turn
+   Secret and both bus keys (the token also self-expires via TTL).
+
+### Per-user sessions (Option C)
+
+Unlike the spike's single global session, the scoped watcher keeps **one Claude
+session per Rancher user** (`$WORKDIR/sessions/<user_id>`, `--resume`'d on that
+user's next turn). Continuity *within* a user, isolation *across* users. The
+`user_id` comes from the token-mint response (`.userId`), carried in the per-turn
+Secret — never guessed from any environment/account email (the system prompt is
+explicit about ignoring the operator's Claude account identity).
+
+### Security model — what makes it "scoped"
+
+- **Claude never holds cluster credentials.** No kubeconfig, no `kubectl`; its
+  only tools are `mcp__rancher__*`, and each call is authorized by Rancher as the
+  user. A user can only ever see/do what their own RBAC allows.
+- **Raw `R_SESS` never leaves the cluster.** Only a short-TTL *derived* token
+  crosses the bus, and only inside a per-turn Secret in an isolated namespace —
+  not in a ConfigMap, not next to the chat text, not in the prompt or on any
+  process command line.
+- **Read-only by default.** `hooks/mcp-mutation-guard.sh` is a PreToolUse guard
+  that **denies** mutating rancher tools (`create/patch/update/delete/scale/
+  apply/remove/set…`) unless `SCOPED_ALLOW_MUTATIONS=true`. This sits *on top of*
+  the user's RBAC — a second brake, so the model can't change anything unless the
+  operator opted in. (Note: Claude Code hooks/`--allowedTools` are a usability
+  guard, not a hard security boundary; the real boundary is Rancher RBAC on the
+  minted token.)
+- **Least-privilege watcher (`p2-rbac.yaml`).** The watcher runs on the
+  `lizai-scoped-watcher` ServiceAccount, which can *only*: read/patch the two bus
+  ConfigMaps (by name), `get` the per-turn token Secrets (only in
+  `lizai-scoped-tokens`), and port-forward to `rancher-mcp-server`. It **cannot**
+  read `llm-secret`, cannot `exec`, cannot list secrets cluster-wide, cannot touch
+  the rest of the cluster.
+
+### Setup
+
+```bash
+cd scoped
+
+# 1) least-privilege identities: token namespace + watcher ServiceAccount RBAC
+kubectl apply -f p2-rbac.yaml
+
+# 2) in-cluster half: MCP server + bus + the lizai-scoped agent
+./deploy.sh                        # re-run after editing server.py
+kubectl -n cattle-ai-agent-system logs deploy/lizai-scoped-mcp -f
+#   → [scoped] up; ns=... req=lizai-scoped-req resp=lizai-scoped-resp ...
+
+# 3) run the watcher on your machine (persistent session).
+#    Give it a kubeconfig for the least-privilege lizai-scoped-watcher SA
+#    (see "least-privilege watcher" above); an admin kubeconfig also works.
+KUBECONFIG=/path/to/watcher-kubeconfig ./watch-scoped.sh
+```
+
+Open the Rancher UI → **LizAI**, select **LizAI Scoped**, and chat. Actions run
+as *you* — anything your Rancher RBAC forbids is refused; anything mutating is
+refused too unless the watcher was started with `SCOPED_ALLOW_MUTATIONS=true`.
+
+### `empower.sh` — an interactive Claude with the same scoped tools
+
+Want a **full interactive Claude Code REPL** with the exact same RBAC-scoped
+Rancher tools (instead of the one-shot relayed chat)? `empower.sh` mints a
+1-hour derived token locally, sets up the port-forward, and drops you into
+`claude` with `--allowedTools mcp__rancher`:
+
+```bash
+cd scoped
+
+# auth: either export RANCHER_TOKEN, or RANCHER_URL+RANCHER_USERNAME+RANCHER_PASSWORD.
+# convenience: load them from an env file (kept out of git):
+ENV_FILE=~/path/to/.env ./empower.sh                       # fresh read-only session
+SCOPED_ALLOW_MUTATIONS=true ENV_FILE=~/…/.env ./empower.sh  # allow mutating tools
+
+# resume THAT user's LizAI conversation in the interactive REPL
+# (Claude sessions are per-dir, so it runs in the watcher's WORKDIR):
+LIZAI_RESUME_USER=user-xxxxx ENV_FILE=~/…/.env ./empower.sh
+```
+
+Inside, type `/mcp` to confirm the `rancher` tools are attached. The token is
+injected as an MCP header from the env — it never appears in the prompt or the
+chat. Don't drive the LizAI chat for the same user while you're resumed in here
+(two writers to one session collide).
+
+### Configuration (`watch-scoped.sh`)
 
 | Var | Default | Purpose |
 |-----|---------|---------|
-| `BUS_NAMESPACE` / `BUS_REQ` / `BUS_RESP` | as above | Bus location |
-| `WATCHER_TIMEOUT` | `300` | Max seconds to wait for the watcher's reply |
+| `KUBECONFIG` | `~/.kube/config` | Watcher's own bus/secret/port-forward access (use the least-priv SA) |
+| `SCOPED_ALLOW_MUTATIONS` | `false` | `true` lets the mutation guard pass mutating rancher tools |
+| `MODEL` | *(claude default)* | Pin a specific model |
+| `WORKDIR` | `~/.lizai-scoped/work` | Isolates claude; holds `sessions/<user_id>` |
+| `MCP_SVC` / `MCP_LOCAL_PORT` | `rancher-mcp-server` / `9092` | Native Rancher MCP server + local port-forward |
+| `TOKEN_NAMESPACE` | `lizai-scoped-tokens` | Where per-turn token Secrets live |
+| `BUS_NAMESPACE`/`BUS_REQ`/`BUS_RESP` | `cattle-ai-agent-system` / `lizai-scoped-req` / `lizai-scoped-resp` | Bus location |
+
+MCP server (`server.py`): `DERIVED_TOKEN_TTL_MS` (default 10 min),
+`TOKEN_NAMESPACE`, `WATCHER_TIMEOUT`, plus the bus vars above.
 
 ---
 
-## Security notes
-
-- The watcher runs Claude **apply-capable**: it can change the cluster through
-  your `KUBECONFIG`. Scope that kubeconfig to what you're comfortable letting the
-  chat do.
-- `ALLOWED_TOOLS` restricts Claude to `kubectl` locally, so it can't run arbitrary
-  shell on your machine — full cluster power, contained local blast radius.
-- `agent.yaml` sets `humanValidationTools: []`, so `ask_watcher` runs with **no
-  confirmation prompt** in the UI. Add the tool there if you want a click-to-approve
-  step.
-- The repo contains no secrets. Your Claude auth lives with the local `claude`
-  CLI; cluster auth lives in your `KUBECONFIG`.
-
----
-
-## Troubleshooting
+## Troubleshooting (both bridges)
 
 - **Agent crashes / no tool appears** (`'NoneType' object has no attribute
   'get'`): the tool must carry `_meta.toolset == "rancher"` (matches the
-  `AIAgentConfig` `toolSet`). `server.py` sets this — check you deployed the
-  current code (re-run `deploy.sh`).
+  `AIAgentConfig` `toolSet`). `server.py` sets this — re-run `deploy.sh`.
 - **Agent can't connect**: the agent connects on path **`/`**, not `/mcp`.
   `server.py` mounts MCP as a catch-all for this reason. Verify `mcpURL` in
   `agent.yaml` matches the Service name/namespace.
 - **Tools don't load**: the server uses MCP **stateless + JSON** mode. Stateful
   SSE mode breaks tool loading here — don't switch it.
-- **Replies time out**: check the watcher is running and its `KUBECONFIG` can
-  `kubectl -n cattle-ai-agent-system get cm lizai-bus-req`. The MCP server waits
-  `WATCHER_TIMEOUT` (300s) then returns a timeout message.
+- **Replies time out**: check the watcher is running and its `KUBECONFIG` can read
+  the request ConfigMap. The MCP server waits `WATCHER_TIMEOUT` (300s) then returns
+  a timeout message.
+- **Scoped: "could not establish your scoped cluster identity"**: the token mint
+  failed — check the MCP server pod logs and that `rancher-mcp-server` is reachable
+  from the watcher's port-forward.
 - **Watcher dies when you log out**: run it under tmux/systemd/launchd, not a
   plain shell.
-
----
 
 ## Teardown
 
 ```bash
-kubectl delete -f agent.yaml
-kubectl delete -f k8s.yaml
+# spike
+kubectl delete -f spike/agent.yaml -f spike/k8s.yaml
 kubectl -n cattle-ai-agent-system delete configmap lizai-spike-app
-# stop watch.sh; optionally: rm -rf ~/.lizai-bridge
+
+# scoped
+kubectl delete -f scoped/agent.yaml -f scoped/k8s.yaml
+kubectl -n cattle-ai-agent-system delete configmap lizai-scoped-app
+kubectl delete -f scoped/p2-rbac.yaml   # removes the lizai-scoped-tokens namespace
+# stop the watcher(s); optionally rm -rf ~/.lizai-bridge ~/.lizai-scoped
 ```
-
----
-
-## Files
-
-| File | What it is |
-|------|-----------|
-| `server.py` | The MCP server (`ask_watcher` tool) — the linchpin between agent and watcher |
-| `watch.sh` | The local `claude -p` brain that polls the bus, streams claude's steps into a progress log, and does the real work |
-| `k8s.yaml` | MCP server Deployment + Service, `lizai-bridge` RBAC, and the two bus ConfigMaps |
-| `agent.yaml` | The `lizai-spike` `AIAgentConfig` pointing the LizAI agent at our MCP server |
-| `deploy.sh` | Convenience: pack `server.py`, apply `k8s.yaml`, register `agent.yaml` |

@@ -1,3 +1,14 @@
 # Local Claude/watcher working dir
 session_id
 .DS_Store
+
+# Never commit credentials or per-run scratch:
+# minted-token MCP configs, working dirs, and test scratch dirs.
+.mcp.json
+settings.json
+.env
+*.token
+scoped/.p*/
+scoped/.rbac/
+**/last-stream.jsonl
+**/last-stderr.txt
