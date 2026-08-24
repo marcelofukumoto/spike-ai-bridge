@@ -276,6 +276,33 @@ user's next turn). Continuity *within* a user, isolation *across* users. The
 Secret — never guessed from any environment/account email (the system prompt is
 explicit about ignoring the operator's Claude account identity).
 
+### Persona skills (`scoped/skills/`)
+
+Rancher ships 3 curated agents — **`rancher`** (the "Liz" general assistant),
+**`fleet`** (GitOps), and **`provisioning`** (cluster lifecycle). Natively, a
+supervisor LLM *routes* each message to exactly one of them, and each one is
+locked to its own slice of the `rancher-mcp-server` toolset. We reproduce those
+as **Claude Code skills** instead:
+
+| `scoped/skills/…` | mirrors Rancher's | prefers tools like |
+|---|---|---|
+| `rancher-ops/` | `rancher` (Liz) | `getKubernetesResource`, `inspectPod`, `getResourceUsage`, `listClusters` |
+| `rancher-fleet/` | `fleet` | `listGitRepos`, `getBundle`, `analyzeFleetResources` |
+| `rancher-provisioning/` | `provisioning` | `analyzeCluster`, `analyzeClusterMachines`, `createK3kCluster` |
+
+Each skill's **`description`** carries the same "route here when the user asks
+about X" intent the native prompts use — so **Claude's own skill-selector
+replaces the supervisor**, with no extra model hop. And because Claude already
+sees the *full* 33-tool union (one MCP server, no toolset filter), it can pull in
+**two skills in one turn** — e.g. "is my GitRepo failing because a node is down?"
+loads `rancher-fleet` *and* `rancher-provisioning` together, which the native
+one-child-at-a-time supervisor structurally can't do.
+
+The watcher and `empower.sh` sync `scoped/skills/` into the Claude working dir at
+startup and add the `Skill` tool to the allowlist. The skills are **instruction
+only** (no bundled scripts), so they add no new local capability — the mutation
+guard and Rancher RBAC still govern everything.
+
 ### Security model — what makes it "scoped"
 
 - **Claude never holds cluster credentials.** No kubeconfig, no `kubectl`; its

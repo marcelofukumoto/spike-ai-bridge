@@ -41,6 +41,17 @@ MODEL="${MODEL:-}"
 KUBE_TIMEOUT="--request-timeout=15s"
 mkdir -p "$WORKDIR"
 
+# Sync the domain "persona" skills (rancher-ops / fleet / provisioning) into the
+# claude working dir. These are pure-instruction playbooks — claude auto-selects
+# one by its description (replacing Rancher's supervisor router) and reaches for
+# the matching subset of the mcp__rancher tools. Kept script-free so they add NO
+# new local capability: the read-only mutation guard + Rancher RBAC still govern.
+SKILL_SRC="${SKILL_SRC:-$SCRIPT_DIR/skills}"
+if [ -d "$SKILL_SRC" ]; then
+  mkdir -p "$WORKDIR/.claude/skills"
+  cp -R "$SKILL_SRC"/. "$WORKDIR/.claude/skills/" 2>/dev/null || true
+fi
+
 SYS='You are the brain behind a Rancher AI chat assistant, operating strictly through the rancher MCP tools (no shell, no kubectl). Use the mcp rancher tools to inspect the cluster and, when the user asks for a change, apply it via those tools.
 
 IDENTITY — READ CAREFULLY: You are acting as ONE specific Rancher user, defined ENTIRELY by the rancher MCP tools authentication (their Rancher token). Any email address, name, or account identity present in YOUR OWN runtime/environment (for example a Claude or operator account email) is NOT the Rancher user and must be completely ignored — never use it to identify the user or to match/filter their resources. If you genuinely need to state who the user is, obtain it from Rancher itself via the tools (the current-user / me endpoint), never from your environment.
@@ -90,9 +101,10 @@ EOF
 EOF
   mkdir -p "$WORKDIR/sessions"
   local sessfile="$WORKDIR/sessions/$ukey"
+  # Skill = allow claude to load the domain playbooks; mcp__rancher = the tools.
   local -a base=( -p --mcp-config "$WORKDIR/.mcp.json" --strict-mcp-config
                   --settings "$WORKDIR/settings.json"
-                  --allowedTools "mcp__rancher" --append-system-prompt "$SYS"
+                  --allowedTools "mcp__rancher" "Skill" --append-system-prompt "$SYS"
                   --output-format json )
   [ -n "$MODEL" ] && base+=( --model "$MODEL" )
   local -a args=( "${base[@]}" )

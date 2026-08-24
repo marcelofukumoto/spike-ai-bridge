@@ -90,6 +90,12 @@ cat > "$WORK/settings.json" <<EOF
 EOF
 export SCOPED_ALLOW_MUTATIONS="$ALLOW_MUT"
 
+# same domain skills the watcher uses (claude auto-selects rancher-ops/fleet/provisioning)
+if [ -d "$SCRIPT_DIR/skills" ]; then
+  mkdir -p "$WORK/.claude/skills"
+  cp -R "$SCRIPT_DIR/skills"/. "$WORK/.claude/skills/" 2>/dev/null || true
+fi
+
 echo "──────────────────────────────────────────────────────────────"
 echo " Interactive Claude Code — Rancher tools scoped to: $WHO"
 echo " Mutations: $ALLOW_MUT   |   token TTL: $((TTL_MS/60000)) min"
@@ -98,4 +104,4 @@ echo "────────────────────────�
 cd "$WORK"
 # ${arr[@]+"${arr[@]}"} = empty-array-safe expansion under `set -u` on bash 3.2 (macOS)
 exec claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} --mcp-config "$WORK/.mcp.json" --strict-mcp-config \
-  --settings "$WORK/settings.json" --allowedTools "mcp__rancher"
+  --settings "$WORK/settings.json" --allowedTools "mcp__rancher" "Skill"
