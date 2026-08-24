@@ -38,6 +38,10 @@ spike-ai-bridge/
     ├── server.py            scoped MCP server — mints per-user token, relays over the bus
     ├── watch-scoped.sh      local claude -p brain (NO kubeconfig; rancher MCP tools only)
     ├── empower.sh           drop into an INTERACTIVE claude with the same scoped tools
+    ├── skills/              persona playbooks claude auto-selects (rancher-ops/fleet/provisioning)
+    ├── container/           run the brain in a persistent sandbox container
+    │   ├── up.sh                start the long-lived lizai-scoped-agent container
+    │   └── down.sh              stop/remove it (--purge also wipes sessions)
     ├── hooks/
     │   └── mcp-mutation-guard.sh   PreToolUse guard: read-only unless opted in
     ├── k8s.yaml             MCP Deployment/Service + lizai-scoped-mcp RBAC + bus ConfigMaps
@@ -316,15 +320,61 @@ guard and Rancher RBAC still govern everything.
   that **denies** mutating rancher tools (`create/patch/update/delete/scale/
   apply/remove/set…`) unless `SCOPED_ALLOW_MUTATIONS=true`. This sits *on top of*
   the user's RBAC — a second brake, so the model can't change anything unless the
-  operator opted in. (Note: Claude Code hooks/`--allowedTools` are a usability
-  guard, not a hard security boundary; the real boundary is Rancher RBAC on the
-  minted token.)
+  operator opted in.
+- **Local isolation via the sandbox container (`AGENT_CONTAINER=1`).** ⚠️ On the
+  host, `--allowedTools` is **not** a hard boundary — a large `mcp__rancher`
+  result can push Claude to reach for `Bash`/subagents to parse it, and (with
+  permission-bypassed fleet settings) those run on your host, reading local files.
+  The real *local* containment is running the brain **inside a throwaway
+  container** (see below): even if Claude shells out there, it sees only the
+  mounts — never your host `~/.claude/projects`, `.env`, or kubeconfig.
 - **Least-privilege watcher (`p2-rbac.yaml`).** The watcher runs on the
   `lizai-scoped-watcher` ServiceAccount, which can *only*: read/patch the two bus
   ConfigMaps (by name), `get` the per-turn token Secrets (only in
   `lizai-scoped-tokens`), and port-forward to `rancher-mcp-server`. It **cannot**
   read `llm-secret`, cannot `exec`, cannot list secrets cluster-wide, cannot touch
   the rest of the cluster.
+
+> **Boundaries, summarized:** *cluster* actions are bounded by Rancher RBAC + no
+> kubeconfig (always on); *local* blast radius is bounded by the sandbox
+> container (`AGENT_CONTAINER=1`). Run the watcher that way for the full guarantee.
+
+### Sandbox container (`AGENT_CONTAINER=1`)
+
+Runs the scoped brain (`claude`) inside a **persistent** container instead of on
+your host — closing the local-isolation gap above. Unlike the interrupt-duty
+fleet (one `docker run --rm` per dispatch), this container is **long-lived** so
+sessions persist and `empower.sh` can attach to the *same* live instance.
+
+```bash
+cd scoped
+# start the persistent sandbox (reuses the fleet's rancher-agent:latest image)
+KUBECONFIG=/path/to/watcher-kubeconfig ./container/up.sh
+# run the watcher in container mode — each turn is a `docker exec` into it
+AGENT_CONTAINER=1 KUBECONFIG=/path/to/watcher-kubeconfig ./watch-scoped.sh
+# …later:
+./container/down.sh              # stop (keeps sessions);  --purge also wipes them
+```
+
+How it works:
+- **`container/up.sh`** starts `lizai-scoped-agent`: seeds Claude creds from the
+  macOS Keychain, mounts a dedicated persistent `HOME` (`~/.lizai-scoped/agent-home`,
+  the *only* host dir it can write), mounts the watcher kubeconfig (ro) and
+  `scoped/` (ro), and runs its **own** `kubectl port-forward` to
+  `rancher-mcp-server` inside the container. Idempotent.
+- **The watcher** (`AGENT_CONTAINER=1`) keeps doing all the cluster-facing work on
+  the host (bus poll, secret read, token) and runs each turn as
+  `docker exec -e SCOPED_R_TOKEN … claude -p --resume …` — the token is passed per
+  exec (never argv/prompt), sessions live in the shared mount so `--resume` works
+  across turns, and the mutation guard hook still fires.
+- It stays **contained**: the container sees only those three mounts. Verified —
+  host `/Users/…`, `.env`, `~/.claude/projects`, `~/.kube` are all invisible
+  inside it.
+
+Requires Docker (Colima/Rancher Desktop) and the `rancher-agent:latest` image
+(from `../rancher-interrupt-duty/container/`). Creds are seeded once and Claude
+refreshes its own OAuth in the rw `HOME` mount; if a long-idle container hits an
+auth error, `./container/down.sh && ./container/up.sh` re-seeds from the Keychain.
 
 ### Setup
 
@@ -367,6 +417,11 @@ SCOPED_ALLOW_MUTATIONS=true ENV_FILE=~/…/.env ./empower.sh  # allow mutating t
 # resume THAT user's LizAI conversation in the interactive REPL
 # (Claude sessions are per-dir, so it runs in the watcher's WORKDIR):
 LIZAI_RESUME_USER=user-xxxxx ENV_FILE=~/…/.env ./empower.sh
+
+# INSIDE the sandbox container instead of the host (same flag as the watcher).
+# docker exec -it into the live lizai-scoped-agent — shares the watcher's sessions,
+# so LIZAI_RESUME_USER opens the EXACT conversation the chat is using:
+AGENT_CONTAINER=1 LIZAI_RESUME_USER=user-xxxxx ENV_FILE=~/…/.env ./empower.sh
 ```
 
 Inside, type `/mcp` to confirm the `rancher` tools are attached. The token is
@@ -385,9 +440,15 @@ chat. Don't drive the LizAI chat for the same user while you're resumed in here
 | `MCP_SVC` / `MCP_LOCAL_PORT` | `rancher-mcp-server` / `9092` | Native Rancher MCP server + local port-forward |
 | `TOKEN_NAMESPACE` | `lizai-scoped-tokens` | Where per-turn token Secrets live |
 | `BUS_NAMESPACE`/`BUS_REQ`/`BUS_RESP` | `cattle-ai-agent-system` / `lizai-scoped-req` / `lizai-scoped-resp` | Bus location |
+| `AGENT_CONTAINER` | `0` | `1` runs each turn inside the sandbox container (`docker exec`) instead of on the host |
+| `AGENT_IMAGE` | `rancher-agent:latest` | Container image (container mode) |
+| `SCOPED_CONTAINER` | `lizai-scoped-agent` | Container name (container mode) |
+| `AGENT_HOME` | `~/.lizai-scoped/agent-home` | Persistent container `HOME` mount — creds + sessions + skills (container mode) |
 
 MCP server (`server.py`): `DERIVED_TOKEN_TTL_MS` (default 10 min),
 `TOKEN_NAMESPACE`, `WATCHER_TIMEOUT`, plus the bus vars above.
+
+`empower.sh` honors the same `AGENT_CONTAINER` / `SCOPED_CONTAINER` / `AGENT_HOME`.
 
 ---
 

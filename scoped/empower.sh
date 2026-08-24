@@ -14,10 +14,13 @@
 # Cluster access for the port-forward uses your KUBECONFIG (or the watcher's
 # least-privilege one). Reuses the watcher's port-forward if it's already up.
 #
-# Usage:   ./empower.sh                                  # fresh interactive session (read-only)
+# Usage:   ./empower.sh                                  # fresh interactive session on the HOST (read-only)
 #          SCOPED_ALLOW_MUTATIONS=true ./empower.sh       # allow mutating tools
 #          LIZAI_RESUME_USER=user-xbtms ./empower.sh      # RESUME that user's LizAI chat
-#                                                         # (continue the exact conversation)
+#          AGENT_CONTAINER=1 ./empower.sh                 # run INSIDE the persistent sandbox
+#                                                         #   container (docker exec -it) — shares
+#                                                         #   the watcher's live sessions; local
+#                                                         #   blast radius is the container, not host
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -33,8 +36,18 @@ TTL_MS="${TTL_MS:-3600000}"                        # 1h derived token for intera
 ALLOW_MUT="${SCOPED_ALLOW_MUTATIONS:-false}"
 KUBECTL=(kubectl); [ -n "${KUBECONFIG:-}" ] && KUBECTL=(kubectl --kubeconfig="$KUBECONFIG")
 
+# container mode (AGENT_CONTAINER=1): run claude INSIDE the persistent sandbox
+# (container/up.sh) so it shares the watcher's live sessions and is contained.
+AGENT_CONTAINER="${AGENT_CONTAINER:-0}"
+SCOPED_CONTAINER="${SCOPED_CONTAINER:-lizai-scoped-agent}"
+AGENT_IMAGE="${AGENT_IMAGE:-rancher-agent:latest}"
+AGENT_HOME="${AGENT_HOME:-$HOME/.lizai-scoped/agent-home}"
+CTR_WORK="/home/agent/work"
+CTR_HOOK="/opt/scoped/hooks/mcp-mutation-guard.sh"
+
 need() { command -v "$1" >/dev/null || { echo "missing dependency: $1" >&2; exit 1; }; }
-need curl; need jq; need claude
+need curl; need jq
+[ "$AGENT_CONTAINER" = "1" ] && need docker || need claude
 
 # 1) base Rancher token (your identity) — use RANCHER_TOKEN or log in
 if [ -z "${RANCHER_TOKEN:-}" ]; then
@@ -53,6 +66,47 @@ RESP=$(curl -sk "$RURL/v3/tokens" -H "Authorization: Bearer $RANCHER_TOKEN" \
 DERIVED=$(echo "$RESP" | jq -r '.token // empty')
 WHO=$(echo "$RESP" | jq -r '.userId // "?"')
 [ -n "$DERIVED" ] || { echo "token mint failed: $(echo "$RESP" | jq -r '.message // .type // .')" >&2; exit 1; }
+
+# ── CONTAINER MODE: docker exec -it into the persistent sandbox ──────────────
+# Shares the watcher's live sessions (same container, same /home/agent/work), so
+# LIZAI_RESUME_USER resumes the EXACT conversation the chat has been using. Config
+# goes in empower.*-named files to avoid colliding with the watcher's per-turn
+# .mcp.json/settings.json in the same dir.
+if [ "$AGENT_CONTAINER" = "1" ]; then
+  export PATH="$HOME/.rd/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+  if [ "$(docker inspect -f '{{.State.Running}}' "$SCOPED_CONTAINER" 2>/dev/null || true)" != "true" ]; then
+    echo "empower: starting sandbox container '$SCOPED_CONTAINER' ..."
+    AGENT_IMAGE="$AGENT_IMAGE" AGENT_HOME="$AGENT_HOME" SCOPED_CONTAINER="$SCOPED_CONTAINER" \
+      KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}" BUS_NAMESPACE="$NS" MCP_SVC="$MCP_SVC" MCP_CONTAINER_PORT="$PORT" \
+      bash "$SCRIPT_DIR/container/up.sh" || { echo "empower: up.sh failed" >&2; exit 1; }
+  fi
+  WORK="$AGENT_HOME/work"; mkdir -p "$WORK/sessions"
+  RESUME_ARGS=()
+  if [ -n "${LIZAI_RESUME_USER:-}" ]; then
+    SID=$(cat "$WORK/sessions/$LIZAI_RESUME_USER" 2>/dev/null || true)
+    [ -n "$SID" ] || { echo "no LizAI session on disk for user '$LIZAI_RESUME_USER' (chat once first)" >&2; exit 1; }
+    RESUME_ARGS=( --resume "$SID" )
+    echo "↩︎  Resuming LizAI session $SID (user $LIZAI_RESUME_USER) — inside the container."
+    echo "   ⚠  Don't use the LizAI chat for this user while you're in here."
+  fi
+  export EMPOWER_R_TOKEN="$DERIVED"
+  export SCOPED_ALLOW_MUTATIONS="$ALLOW_MUT"
+  cat > "$WORK/empower.mcp.json" <<EOF
+{ "mcpServers": { "rancher": { "type": "http", "url": "http://localhost:$PORT", "headers": { "R_token": "\${EMPOWER_R_TOKEN}", "R_url": "$RURL" } } } }
+EOF
+  cat > "$WORK/empower.settings.json" <<EOF
+{ "hooks": { "PreToolUse": [ { "matcher": "mcp__rancher", "hooks": [ { "type": "command", "command": "$CTR_HOOK" } ] } ] } }
+EOF
+  echo "──────────────────────────────────────────────────────────────"
+  echo " Interactive Claude Code (in container $SCOPED_CONTAINER) — scoped to: $WHO"
+  echo " Mutations: $ALLOW_MUT   |   token TTL: $((TTL_MS/60000)) min"
+  echo " Try:  /mcp   to list tools, then ask about your clusters/projects."
+  echo "──────────────────────────────────────────────────────────────"
+  exec docker exec -it -e EMPOWER_R_TOKEN -e SCOPED_ALLOW_MUTATIONS -w "$CTR_WORK" "$SCOPED_CONTAINER" \
+    claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} --mcp-config "$CTR_WORK/empower.mcp.json" --strict-mcp-config \
+    --settings "$CTR_WORK/empower.settings.json" --permission-mode bypassPermissions \
+    --allowedTools "mcp__rancher" "Skill"
+fi
 
 # 3) port-forward to rancher-mcp-server (reuse the watcher's if already up)
 PF=""

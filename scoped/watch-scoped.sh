@@ -36,9 +36,30 @@ SECRET_PREFIX="${TURN_SECRET_PREFIX:-lizai-scoped-turn-}"
 INTERVAL="${INTERVAL:-2}"
 MCP_SVC="${MCP_SVC:-rancher-mcp-server}"     # the native Rancher MCP server (tools)
 MCP_LOCAL_PORT="${MCP_LOCAL_PORT:-9092}"
-WORKDIR="${WORKDIR:-$HOME/.lizai-scoped/work}"   # isolate claude from any repo/kube context
 MODEL="${MODEL:-}"
 KUBE_TIMEOUT="--request-timeout=15s"
+
+# ── container mode (AGENT_CONTAINER=1) ──────────────────────────────────────
+# claude runs INSIDE a persistent sandbox container (see container/up.sh) instead
+# of on this host, so its local blast radius is a throwaway container. The host
+# still owns all the cluster-facing work (bus poll, secret read, token). Each turn
+# is a `docker exec` into the running container; the container runs its OWN
+# port-forward, so the host does not port-forward in this mode.
+AGENT_CONTAINER="${AGENT_CONTAINER:-0}"
+SCOPED_CONTAINER="${SCOPED_CONTAINER:-lizai-scoped-agent}"
+AGENT_IMAGE="${AGENT_IMAGE:-rancher-agent:latest}"
+AGENT_HOME="${AGENT_HOME:-$HOME/.lizai-scoped/agent-home}"
+CTR_WORK="/home/agent/work"                               # container-side work dir
+CTR_HOOK="/opt/scoped/hooks/mcp-mutation-guard.sh"        # hook path inside the container
+if [ "$AGENT_CONTAINER" = "1" ]; then
+  # WORKDIR is the HOST side of the container's /home/agent/work mount, so files
+  # the host writes here (.mcp.json, settings.json, sessions/) appear in-container.
+  WORKDIR="${WORKDIR:-$AGENT_HOME/work}"
+  MCP_URL="http://localhost:$MCP_LOCAL_PORT"             # the container's own port-forward
+else
+  WORKDIR="${WORKDIR:-$HOME/.lizai-scoped/work}"          # isolate claude from any repo/kube context
+  MCP_URL="http://localhost:$MCP_LOCAL_PORT"
+fi
 mkdir -p "$WORKDIR"
 
 # Sync the domain "persona" skills (rancher-ops / fleet / provisioning) into the
@@ -80,6 +101,17 @@ ensure_portfwd() {
     log "port-forward down — restarting"; start_portfwd
   fi
 }
+# container mode: make sure the persistent sandbox is up (start it via up.sh if
+# not). The container runs its own port-forward, so the host does not.
+ensure_container() {
+  [ "$(docker inspect -f '{{.State.Running}}' "$SCOPED_CONTAINER" 2>/dev/null || true)" = "true" ] && return 0
+  log "container $SCOPED_CONTAINER not running — starting via up.sh"
+  AGENT_IMAGE="$AGENT_IMAGE" AGENT_HOME="$AGENT_HOME" SCOPED_CONTAINER="$SCOPED_CONTAINER" \
+    KUBECONFIG="$KUBECONFIG" BUS_NAMESPACE="$NS" MCP_SVC="$MCP_SVC" MCP_CONTAINER_PORT="$MCP_LOCAL_PORT" \
+    bash "$SCRIPT_DIR/container/up.sh" >>"$WORKDIR/container-up.log" 2>&1 || log "up.sh failed (see $WORKDIR/container-up.log)"
+}
+# NOTE: cleanup does NOT stop the container — it is persistent by design (empower
+# and the next watcher reuse it + its live sessions). Use container/down.sh.
 cleanup() { [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null; }
 trap cleanup EXIT INT TERM
 
@@ -90,31 +122,54 @@ trap cleanup EXIT INT TERM
 # global REPLY_TEXT with the answer.
 REPLY_TEXT=""
 run_claude() {
-  local msg="$1" derived="$2" rurl="$3" ukey="$4" rc out sid
+  local msg="$1" derived="$2" rurl="$3" ukey="$4" rc out sid hookpath
   export SCOPED_R_TOKEN="$derived"        # header value is read from the env, not the file
+  # hook path differs by mode: host path vs the container's read-only mount.
+  if [ "$AGENT_CONTAINER" = "1" ]; then hookpath="$CTR_HOOK"; else hookpath="$MUTATION_HOOK"; fi
   cat > "$WORKDIR/.mcp.json" <<EOF
-{ "mcpServers": { "rancher": { "type": "http", "url": "http://localhost:$MCP_LOCAL_PORT", "headers": { "R_token": "\${SCOPED_R_TOKEN}", "R_url": "$rurl" } } } }
+{ "mcpServers": { "rancher": { "type": "http", "url": "$MCP_URL", "headers": { "R_token": "\${SCOPED_R_TOKEN}", "R_url": "$rurl" } } } }
 EOF
   # PreToolUse hook: deny mutating rancher tools unless SCOPED_ALLOW_MUTATIONS=true
   cat > "$WORKDIR/settings.json" <<EOF
-{ "hooks": { "PreToolUse": [ { "matcher": "mcp__rancher", "hooks": [ { "type": "command", "command": "$MUTATION_HOOK" } ] } ] } }
+{ "hooks": { "PreToolUse": [ { "matcher": "mcp__rancher", "hooks": [ { "type": "command", "command": "$hookpath" } ] } ] } }
 EOF
   mkdir -p "$WORKDIR/sessions"
   local sessfile="$WORKDIR/sessions/$ukey"
-  # Skill = allow claude to load the domain playbooks; mcp__rancher = the tools.
-  local -a base=( -p --mcp-config "$WORKDIR/.mcp.json" --strict-mcp-config
-                  --settings "$WORKDIR/settings.json"
-                  --allowedTools "mcp__rancher" "Skill" --append-system-prompt "$SYS"
-                  --output-format json )
-  [ -n "$MODEL" ] && base+=( --model "$MODEL" )
-  local -a args=( "${base[@]}" )
-  [ -f "$sessfile" ] && args+=( --resume "$(cat "$sessfile")" )
-  out=$( cd "$WORKDIR" && printf '%s' "$msg" | claude "${args[@]}" 2>"$WORKDIR/last-stderr.txt" ); rc=$?
-  # stale/invalid session for this user -> retry fresh once
-  if [ $rc -ne 0 ] && [ -f "$sessfile" ]; then
-    rm -f "$sessfile"
-    out=$( cd "$WORKDIR" && printf '%s' "$msg" | claude "${base[@]}" 2>"$WORKDIR/last-stderr.txt" ); rc=$?
+  local sid_prev=""; [ -f "$sessfile" ] && sid_prev="$(cat "$sessfile")"
+
+  if [ "$AGENT_CONTAINER" = "1" ]; then
+    # claude runs INSIDE the persistent sandbox. Files live in the shared work
+    # mount ($WORKDIR ↔ $CTR_WORK); the token is passed per-exec via -e (never
+    # argv). bypassPermissions is safe here — the container is the sandbox — and
+    # the mutation guard hook still fires (matcher-based hooks run regardless).
+    local -a cbase=( -p --mcp-config "$CTR_WORK/.mcp.json" --strict-mcp-config
+                     --settings "$CTR_WORK/settings.json" --permission-mode bypassPermissions
+                     --allowedTools "mcp__rancher" "Skill" --append-system-prompt "$SYS"
+                     --output-format json )
+    [ -n "$MODEL" ] && cbase+=( --model "$MODEL" )
+    local -a cargs=( "${cbase[@]}" ); [ -n "$sid_prev" ] && cargs+=( --resume "$sid_prev" )
+    out=$( printf '%s' "$msg" | docker exec -i -e SCOPED_R_TOKEN -e SCOPED_ALLOW_MUTATIONS -w "$CTR_WORK" \
+             "$SCOPED_CONTAINER" claude "${cargs[@]}" 2>"$WORKDIR/last-stderr.txt" ); rc=$?
+    if [ $rc -ne 0 ] && [ -n "$sid_prev" ]; then     # stale session -> retry fresh once
+      rm -f "$sessfile"
+      out=$( printf '%s' "$msg" | docker exec -i -e SCOPED_R_TOKEN -e SCOPED_ALLOW_MUTATIONS -w "$CTR_WORK" \
+               "$SCOPED_CONTAINER" claude "${cbase[@]}" 2>"$WORKDIR/last-stderr.txt" ); rc=$?
+    fi
+  else
+    # Skill = allow claude to load the domain playbooks; mcp__rancher = the tools.
+    local -a base=( -p --mcp-config "$WORKDIR/.mcp.json" --strict-mcp-config
+                    --settings "$WORKDIR/settings.json"
+                    --allowedTools "mcp__rancher" "Skill" --append-system-prompt "$SYS"
+                    --output-format json )
+    [ -n "$MODEL" ] && base+=( --model "$MODEL" )
+    local -a args=( "${base[@]}" ); [ -n "$sid_prev" ] && args+=( --resume "$sid_prev" )
+    out=$( cd "$WORKDIR" && printf '%s' "$msg" | claude "${args[@]}" 2>"$WORKDIR/last-stderr.txt" ); rc=$?
+    if [ $rc -ne 0 ] && [ -n "$sid_prev" ]; then     # stale session -> retry fresh once
+      rm -f "$sessfile"
+      out=$( cd "$WORKDIR" && printf '%s' "$msg" | claude "${base[@]}" 2>"$WORKDIR/last-stderr.txt" ); rc=$?
+    fi
   fi
+
   # persist THIS user's session id + extract the reply text from the json result
   sid=$(printf '%s' "$out" | jq -r '.session_id // empty' 2>/dev/null)
   [ -n "$sid" ] && printf '%s' "$sid" > "$sessfile"
@@ -128,11 +183,16 @@ get_secret_val() {  # $1=secret name, $2=key  (per-turn tokens live in TOKEN_NS)
   kubectl -n "$TOKEN_NS" get secret "$1" $KUBE_TIMEOUT -o jsonpath="{.data.$2}" 2>/dev/null | base64 -d 2>/dev/null
 }
 
-start_portfwd
-log "claude scoped-brain started (ns=$NS req=$REQ resp=$RESP mcp=$MCP_SVC:$MCP_LOCAL_PORT workdir=$WORKDIR model='${MODEL:-default}')"
+if [ "$AGENT_CONTAINER" = "1" ]; then
+  ensure_container
+  log "claude scoped-brain started in CONTAINER '$SCOPED_CONTAINER' (image=$AGENT_IMAGE ns=$NS mcp=$MCP_SVC:$MCP_LOCAL_PORT workdir=$WORKDIR model='${MODEL:-default}')"
+else
+  start_portfwd
+  log "claude scoped-brain started on HOST (ns=$NS req=$REQ resp=$RESP mcp=$MCP_SVC:$MCP_LOCAL_PORT workdir=$WORKDIR model='${MODEL:-default}')"
+fi
 
 while true; do
-  ensure_portfwd
+  if [ "$AGENT_CONTAINER" = "1" ]; then ensure_container; else ensure_portfwd; fi
   ids=$(kubectl -n "$NS" get cm "$REQ" $KUBE_TIMEOUT -o json 2>/dev/null | jq -r '.data // {} | keys[]' 2>/dev/null)
   for id in $ids; do
     have=$(kubectl -n "$NS" get cm "$RESP" $KUBE_TIMEOUT -o json 2>/dev/null | jq -r --arg k "$id" '.data // {} | has($k)' 2>/dev/null)
