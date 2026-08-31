@@ -114,6 +114,14 @@ run_claude() {
 
 echo "[watcher] claude brain started (ns=$NS tools='$ALLOWED_TOOLS' workdir=$WORKDIR model='${MODEL:-default}')"
 [ -f "$SESSFILE" ] && echo "[watcher] resuming session $(cat "$SESSFILE")"
+
+# manager integration: pidfile + a BACKGROUND heartbeat so dashboard/manager-console can see and control
+# this watcher. Heartbeat runs in its own loop (not per-turn) so a long claude turn never lets the
+# manager's freshness check judge us wedged and restart us mid-turn.
+STATE_DIR="${STATE_DIR:-$HOME/.lizai-bridge}"; mkdir -p "$STATE_DIR"; echo $$ > "$STATE_DIR/watcher.pid"
+( while :; do date +%s > "$STATE_DIR/heartbeat"; sleep 15; done ) & HB_PID=$!
+trap '[ -n "${HB_PID:-}" ] && kill "$HB_PID" 2>/dev/null; rm -f "$STATE_DIR/watcher.pid" 2>/dev/null' EXIT INT TERM
+
 while true; do
   ids=$(kubectl -n "$NS" get cm "$REQ" -o json --request-timeout=15s 2>/dev/null \
         | jq -r '.data // {} | keys[]' 2>/dev/null)

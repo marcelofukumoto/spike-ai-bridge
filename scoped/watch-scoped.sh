@@ -36,7 +36,7 @@ SECRET_PREFIX="${TURN_SECRET_PREFIX:-lizai-scoped-turn-}"
 INTERVAL="${INTERVAL:-2}"
 MCP_SVC="${MCP_SVC:-rancher-mcp-server}"     # the native Rancher MCP server (tools)
 MCP_LOCAL_PORT="${MCP_LOCAL_PORT:-9092}"
-MODEL="${MODEL:-}"
+MODEL="${MODEL:-claude-opus-4-8[1m]}"            # Opus 4.8 (1M context) — fleet default
 KUBE_TIMEOUT="--request-timeout=15s"
 
 # ── container mode (AGENT_CONTAINER=1) ──────────────────────────────────────
@@ -112,7 +112,17 @@ ensure_container() {
 }
 # NOTE: cleanup does NOT stop the container — it is persistent by design (empower
 # and the next watcher reuse it + its live sessions). Use container/down.sh.
-cleanup() { [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null; }
+#
+# manager integration: pidfile + a BACKGROUND heartbeat so dashboard/manager-console can see and control
+# this watcher. Heartbeat runs in its own loop (not per-turn) so a long claude turn (>WATCHER_HB_FRESH)
+# never lets the manager's freshness check judge us wedged and restart us mid-turn.
+STATE_DIR="${STATE_DIR:-$HOME/.lizai-scoped}"; mkdir -p "$STATE_DIR"; echo $$ > "$STATE_DIR/watcher.pid"
+( while :; do date +%s > "$STATE_DIR/heartbeat"; sleep 15; done ) & HB_PID=$!
+cleanup() {
+  [ -n "${PF_PID:-}" ] && kill "$PF_PID" 2>/dev/null
+  [ -n "${HB_PID:-}" ] && kill "$HB_PID" 2>/dev/null
+  rm -f "$STATE_DIR/watcher.pid" 2>/dev/null
+}
 trap cleanup EXIT INT TERM
 
 # ── run claude for one turn, tools = mcp__rancher only, token via env ──

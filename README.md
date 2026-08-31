@@ -92,6 +92,16 @@ Your Claude auth lives with the local `claude` CLI. Cluster auth lives in your
 blocks `.mcp.json`, `settings.json`, `.env`, and per-run scratch so a minted
 token can never be committed.
 
+### Fleet / manager integration
+
+Both watchers register with the same control plane the rest of the console fleet
+uses (`dashboard/manager-console`): on start each writes its PID to
+`$STATE_DIR/watcher.pid` (`~/.lizai-bridge` for spike, `~/.lizai-scoped` for
+scoped) and runs a **background heartbeat** that refreshes `$STATE_DIR/heartbeat`
+every 15s. The heartbeat lives in its own loop — not per-turn — so a long claude
+turn never goes stale and the manager's freshness check can't judge the watcher
+wedged and restart it mid-turn. The pidfile + heartbeat are cleaned up on exit.
+
 ---
 
 # Bridge 1 — `spike/` (full-power)
@@ -188,7 +198,7 @@ deployments in kube-system"*, *"scale X to 2"*). Send **`reset`** to start over.
 | Var | Default | Purpose |
 |-----|---------|---------|
 | `KUBECONFIG` | `~/.kube/config` | Cluster access **and** the identity Claude acts as |
-| `MODEL` | *(claude default)* | Pin a specific model; empty uses your pinned default |
+| `MODEL` | `claude-opus-4-8[1m]` | Model the brain runs on (fleet default: Opus 4.8, 1M context); override to pin another |
 | `ALLOWED_TOOLS` | `Bash(kubectl:*)` | What Claude may run locally — kubectl only by design |
 | `WORKDIR` | `~/.lizai-bridge/work` | Isolates Claude from local repo context; holds `session_id` |
 | `STREAM_PROGRESS` | `true` | `true` = progress log + final answer; `false` = final answer only |
@@ -435,7 +445,7 @@ chat. Don't drive the LizAI chat for the same user while you're resumed in here
 |-----|---------|---------|
 | `KUBECONFIG` | `~/.kube/config` | Watcher's own bus/secret/port-forward access (use the least-priv SA) |
 | `SCOPED_ALLOW_MUTATIONS` | `false` | `true` lets the mutation guard pass mutating rancher tools |
-| `MODEL` | *(claude default)* | Pin a specific model |
+| `MODEL` | `claude-opus-4-8[1m]` | Model the brain runs on (fleet default: Opus 4.8, 1M context); override to pin another |
 | `WORKDIR` | `~/.lizai-scoped/work` | Isolates claude; holds `sessions/<user_id>` |
 | `MCP_SVC` / `MCP_LOCAL_PORT` | `rancher-mcp-server` / `9092` | Native Rancher MCP server + local port-forward |
 | `TOKEN_NAMESPACE` | `lizai-scoped-tokens` | Where per-turn token Secrets live |
@@ -448,7 +458,8 @@ chat. Don't drive the LizAI chat for the same user while you're resumed in here
 MCP server (`server.py`): `DERIVED_TOKEN_TTL_MS` (default 10 min),
 `TOKEN_NAMESPACE`, `WATCHER_TIMEOUT`, plus the bus vars above.
 
-`empower.sh` honors the same `AGENT_CONTAINER` / `SCOPED_CONTAINER` / `AGENT_HOME`.
+`empower.sh` honors the same `MODEL` (default `claude-opus-4-8[1m]`) and
+`AGENT_CONTAINER` / `SCOPED_CONTAINER` / `AGENT_HOME`.
 
 ---
 

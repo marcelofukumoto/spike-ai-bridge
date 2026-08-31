@@ -34,6 +34,7 @@ MCP_SVC="${MCP_SVC:-rancher-mcp-server}"
 PORT="${MCP_LOCAL_PORT:-9092}"
 TTL_MS="${TTL_MS:-3600000}"                        # 1h derived token for interactive use
 ALLOW_MUT="${SCOPED_ALLOW_MUTATIONS:-false}"
+MODEL="${MODEL:-claude-opus-4-8[1m]}"              # Opus 4.8 (1M context) — fleet default
 KUBECTL=(kubectl); [ -n "${KUBECONFIG:-}" ] && KUBECTL=(kubectl --kubeconfig="$KUBECONFIG")
 
 # container mode (AGENT_CONTAINER=1): run claude INSIDE the persistent sandbox
@@ -103,7 +104,7 @@ EOF
   echo " Try:  /mcp   to list tools, then ask about your clusters/projects."
   echo "──────────────────────────────────────────────────────────────"
   exec docker exec -it -e EMPOWER_R_TOKEN -e SCOPED_ALLOW_MUTATIONS -w "$CTR_WORK" "$SCOPED_CONTAINER" \
-    claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} --mcp-config "$CTR_WORK/empower.mcp.json" --strict-mcp-config \
+    claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} --model "$MODEL" --mcp-config "$CTR_WORK/empower.mcp.json" --strict-mcp-config \
     --settings "$CTR_WORK/empower.settings.json" --permission-mode bypassPermissions \
     --allowedTools "mcp__rancher" "Skill"
 fi
@@ -157,5 +158,5 @@ echo " Try:  /mcp   to list tools, then ask about your clusters/projects."
 echo "──────────────────────────────────────────────────────────────"
 cd "$WORK"
 # ${arr[@]+"${arr[@]}"} = empty-array-safe expansion under `set -u` on bash 3.2 (macOS)
-exec claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} --mcp-config "$WORK/.mcp.json" --strict-mcp-config \
+exec claude ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} --model "$MODEL" --mcp-config "$WORK/.mcp.json" --strict-mcp-config \
   --settings "$WORK/settings.json" --allowedTools "mcp__rancher" "Skill"
