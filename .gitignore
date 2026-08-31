@@ -12,3 +12,4 @@ scoped/.p*/
 scoped/.rbac/
 **/last-stream.jsonl
 **/last-stderr.txt
+__pycache__/
