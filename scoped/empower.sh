@@ -8,11 +8,13 @@
 # and injected as an MCP header from the env — it never appears in the prompt or
 # in any chat.
 #
+# RELAY EDITION: NO kubeconfig, NO port-forward. It reaches the Rancher tools over
+# $RANCHER_MCP_URL (the rancher-mcp-server ingress) directly; auth is the minted
+# token in the R_token header. All it needs is curl + the claude CLI.
+#
 # Auth (either):
 #   - export RANCHER_TOKEN=<a Rancher API token>            (used as-is), or
 #   - export RANCHER_URL RANCHER_USERNAME RANCHER_PASSWORD  (logs in for you)
-# Cluster access for the port-forward uses your KUBECONFIG (or the watcher's
-# least-privilege one). Reuses the watcher's port-forward if it's already up.
 #
 # Usage:   ./empower.sh                                  # fresh interactive session on the HOST (read-only)
 #          SCOPED_ALLOW_MUTATIONS=true ./empower.sh       # allow mutating tools
@@ -28,14 +30,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 #   ENV_FILE=~/Projects/rancher-interrupt-duty/.env ./empower.sh
 [ -n "${ENV_FILE:-}" ] && [ -f "$ENV_FILE" ] && { set -a; . "$ENV_FILE"; set +a; }
 
-RURL="${RANCHER_URL:-https://rancher.13.48.147.135.sslip.io}"
-NS="${MCP_NS:-cattle-ai-agent-system}"
-MCP_SVC="${MCP_SVC:-rancher-mcp-server}"
-PORT="${MCP_LOCAL_PORT:-9092}"
+RANCHER_IP="${RANCHER_IP:-13.48.147.135}"
+RURL="${RANCHER_URL:-https://rancher.${RANCHER_IP}.sslip.io}"
+RANCHER_MCP_URL="${RANCHER_MCP_URL:-https://rancher-mcp.${RANCHER_IP}.sslip.io}"   # tools ingress (no port-forward)
 TTL_MS="${TTL_MS:-3600000}"                        # 1h derived token for interactive use
 ALLOW_MUT="${SCOPED_ALLOW_MUTATIONS:-false}"
 MODEL="${MODEL:-claude-opus-4-8[1m]}"              # Opus 4.8 (1M context) — fleet default
-KUBECTL=(kubectl); [ -n "${KUBECONFIG:-}" ] && KUBECTL=(kubectl --kubeconfig="$KUBECONFIG")
 
 # container mode (AGENT_CONTAINER=1): run claude INSIDE the persistent sandbox
 # (container/up.sh) so it shares the watcher's live sessions and is contained.
@@ -78,7 +78,6 @@ if [ "$AGENT_CONTAINER" = "1" ]; then
   if [ "$(docker inspect -f '{{.State.Running}}' "$SCOPED_CONTAINER" 2>/dev/null || true)" != "true" ]; then
     echo "empower: starting sandbox container '$SCOPED_CONTAINER' ..."
     AGENT_IMAGE="$AGENT_IMAGE" AGENT_HOME="$AGENT_HOME" SCOPED_CONTAINER="$SCOPED_CONTAINER" \
-      KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}" BUS_NAMESPACE="$NS" MCP_SVC="$MCP_SVC" MCP_CONTAINER_PORT="$PORT" \
       bash "$SCRIPT_DIR/container/up.sh" || { echo "empower: up.sh failed" >&2; exit 1; }
   fi
   WORK="$AGENT_HOME/work"; mkdir -p "$WORK/sessions"
@@ -93,7 +92,7 @@ if [ "$AGENT_CONTAINER" = "1" ]; then
   export EMPOWER_R_TOKEN="$DERIVED"
   export SCOPED_ALLOW_MUTATIONS="$ALLOW_MUT"
   cat > "$WORK/empower.mcp.json" <<EOF
-{ "mcpServers": { "rancher": { "type": "http", "url": "http://localhost:$PORT", "headers": { "R_token": "\${EMPOWER_R_TOKEN}", "R_url": "$RURL" } } } }
+{ "mcpServers": { "rancher": { "type": "http", "url": "$RANCHER_MCP_URL", "headers": { "R_token": "\${EMPOWER_R_TOKEN}", "R_url": "$RURL" } } } }
 EOF
   cat > "$WORK/empower.settings.json" <<EOF
 { "hooks": { "PreToolUse": [ { "matcher": "mcp__rancher", "hooks": [ { "type": "command", "command": "$CTR_HOOK" } ] } ] } }
@@ -109,15 +108,7 @@ EOF
     --allowedTools "mcp__rancher" "Skill"
 fi
 
-# 3) port-forward to rancher-mcp-server (reuse the watcher's if already up)
-PF=""
-if ! curl -s -o /dev/null "http://localhost:$PORT/" --max-time 2 2>/dev/null; then
-  "${KUBECTL[@]}" -n "$NS" port-forward "svc/$MCP_SVC" "$PORT:80" >/tmp/empower-pf.log 2>&1 &
-  PF=$!
-  for _ in $(seq 1 12); do curl -s -o /dev/null "http://localhost:$PORT/" --max-time 2 2>/dev/null && break; sleep 0.5; done
-fi
-
-# 4) working dir + session: fresh, OR resume an existing LizAI chat session.
+# 3) working dir + session: fresh, OR resume an existing LizAI chat session.
 #    LIZAI_RESUME_USER=<rancher user id, e.g. user-xbtms> resumes THAT user's
 #    LizAI conversation (Claude sessions are per-dir, so we run in the watcher's
 #    WORKDIR where the bridge stored it). Do NOT use the LizAI chat for the same
@@ -134,11 +125,11 @@ if [ -n "${LIZAI_RESUME_USER:-}" ]; then
 else
   WORK=$(mktemp -d); OWN_WORK=true
 fi
-cleanup() { [ -n "$PF" ] && kill "$PF" 2>/dev/null; rm -f "$WORK/.mcp.json" "$WORK/settings.json"; [ "$OWN_WORK" = true ] && rm -rf "$WORK"; }
+cleanup() { rm -f "$WORK/.mcp.json" "$WORK/settings.json"; [ "$OWN_WORK" = true ] && rm -rf "$WORK"; }
 trap cleanup EXIT INT TERM
 export EMPOWER_R_TOKEN="$DERIVED"
 cat > "$WORK/.mcp.json" <<EOF
-{ "mcpServers": { "rancher": { "type": "http", "url": "http://localhost:$PORT", "headers": { "R_token": "\${EMPOWER_R_TOKEN}", "R_url": "$RURL" } } } }
+{ "mcpServers": { "rancher": { "type": "http", "url": "$RANCHER_MCP_URL", "headers": { "R_token": "\${EMPOWER_R_TOKEN}", "R_url": "$RURL" } } } }
 EOF
 cat > "$WORK/settings.json" <<EOF
 { "hooks": { "PreToolUse": [ { "matcher": "mcp__rancher", "hooks": [ { "type": "command", "command": "$SCRIPT_DIR/hooks/mcp-mutation-guard.sh" } ] } ] } }

@@ -1,55 +1,20 @@
-# LizAI SCOPED bridge — parallel to the original spike (all names: lizai-scoped-*).
-# Leaves lizai-spike / lizai-bus-* / lizai-spike-mcp untouched.
+# LizAI SCOPED bridge — RELAY EDITION (kubeconfig-free watcher).
 #
 # server.py is delivered via ConfigMap `lizai-scoped-app` (created from server.py
-# at deploy time by deploy.sh). The MCP server SA can read/patch the two scoped
-# bus ConfigMaps AND create/delete the per-turn token Secrets.
+# by deploy.sh). Unlike the bus edition, the server needs NO Kubernetes API access
+# (no ConfigMap bus, no per-turn Secrets) — so there is no Role/RoleBinding here.
+# It relays turns to the watcher over HTTP; the watcher authenticates with a bearer
+# from Secret `lizai-scoped-watcher-token` (created by deploy.sh, never committed).
+#
+# Two ingresses expose what the (kubeconfig-free) local side needs:
+#   • lizai-scoped.<IP>.sslip.io/watch   → this bridge's relay endpoints
+#   • rancher-mcp.<IP>.sslip.io/         → the native rancher-mcp-server (tools);
+#     auth is the per-turn R_token header (a real, short-TTL Rancher token).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: lizai-scoped-mcp
   namespace: cattle-ai-agent-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: lizai-scoped-mcp
-  namespace: cattle-ai-agent-system
-rules:
-  - apiGroups: [""]
-    resources: [configmaps]
-    verbs: [get, list, watch, create, update, patch]
-  # per-turn derived-token Secrets are created in the dedicated `lizai-scoped-tokens`
-  # namespace (see p2-rbac.yaml) — NOT here — so the watcher SA can be scoped to
-  # only those Secrets without seeing this namespace's llm-secret etc.
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: lizai-scoped-mcp
-  namespace: cattle-ai-agent-system
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: lizai-scoped-mcp
-subjects:
-  - kind: ServiceAccount
-    name: lizai-scoped-mcp
-    namespace: cattle-ai-agent-system
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: lizai-scoped-req
-  namespace: cattle-ai-agent-system
-  labels: { app: lizai-scoped, bus: request }
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: lizai-scoped-resp
-  namespace: cattle-ai-agent-system
-  labels: { app: lizai-scoped, bus: response }
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -68,8 +33,12 @@ spec:
       containers:
         - name: server
           image: python:3.12-slim
-          command: ["sh", "-c", "pip install --no-cache-dir --root-user-action=ignore 'mcp<2' uvicorn kubernetes requests && python /app/server.py"]
+          command: ["sh", "-c", "pip install --no-cache-dir --root-user-action=ignore 'mcp<2' uvicorn requests && python /app/server.py"]
           ports: [{ containerPort: 80, protocol: TCP }]
+          env:
+            - name: WATCHER_TOKEN
+              valueFrom:
+                secretKeyRef: { name: lizai-scoped-watcher-token, key: token }
           volumeMounts:
             - { mountPath: /app, name: app }
           resources:
@@ -88,3 +57,49 @@ metadata:
 spec:
   selector: { app: lizai-scoped-mcp }
   ports: [{ port: 80, targetPort: 80, protocol: TCP }]
+---
+# Relay ingress — ONLY the /watch endpoints are exposed externally; the agent
+# still reaches the MCP "/" over the in-cluster Service.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: lizai-scoped-relay
+  namespace: cattle-ai-agent-system
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts: [lizai-scoped.13.48.147.135.sslip.io]
+      secretName: lizai-scoped-relay-tls
+  rules:
+    - host: lizai-scoped.13.48.147.135.sslip.io
+      http:
+        paths:
+          - path: /watch
+            pathType: Prefix
+            backend: { service: { name: lizai-scoped-mcp, port: { number: 80 } } }
+---
+# Tools ingress — exposes the native rancher-mcp-server so the kubeconfig-free
+# watcher/empower can reach the Rancher tools by URL. Auth is the R_token header.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: rancher-mcp
+  namespace: cattle-ai-agent-system
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts: [rancher-mcp.13.48.147.135.sslip.io]
+      secretName: rancher-mcp-tls
+  rules:
+    - host: rancher-mcp.13.48.147.135.sslip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: { service: { name: rancher-mcp-server, port: { number: 80 } } }
